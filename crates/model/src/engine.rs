@@ -1,3 +1,4 @@
+use crate::config::ModelConfig;
 use crate::loader::{LoadedWeight, ModelLoader};
 use crate::tokenizer::Tokenizer;
 use std::io::{self, Write};
@@ -21,54 +22,73 @@ pub struct LlmEngine {
     blocks: Vec<TransformerBlock>,
     final_norm: Tensor,
     lm_head: Linear,
+    pub config: ModelConfig,
+    pub rope_inv_freq: Vec<f32>,
+    pub eos_ids: Vec<u32>,
 }
 
 impl LlmEngine {
-    pub fn load(model_path: &str, tokenizer_path: &str) -> Self {
+    pub fn load(
+        model_path: &str,
+        tokenizer_path: &str,
+        config_path: Option<&str>,
+        num_threads: Option<usize>,
+    ) -> Self {
         println!(" Loading model weights into RAM (this may take a few seconds)...");
-        
-       // 1. ASYMMETRIC THREAD PINNING
-        // Lock Rayon threads to Physical Cores. This eliminates OS context-switching
-        // and keeps the L1 cache hot for the memory-bound Decode phase!
+
         if let Some(core_ids) = core_affinity::get_core_ids() {
-            let physical_cores = core_ids.len();
+            let target_threads = num_threads
+                .unwrap_or_else(|| (core_ids.len() / 2).max(1))
+                .min(core_ids.len());
+
+            // Pick even-indexed cores first to avoid sibling hyperthreads sharing L1 cache
+            let mut selected_cores: Vec<_> = core_ids.iter().step_by(2).copied().collect();
+            if selected_cores.len() < target_threads {
+                for c in core_ids.iter().skip(1).step_by(2) {
+                    if selected_cores.len() >= target_threads {
+                        break;
+                    }
+                    selected_cores.push(*c);
+                }
+            }
+            selected_cores.truncate(target_threads);
+
             let _ = rayon::ThreadPoolBuilder::new()
-                .num_threads(physical_cores)
+                .num_threads(target_threads)
                 .start_handler(move |thread_idx| {
-                    // Pin this specific Rayon worker thread to a specific physical core
-                    if let Some(core_id) = core_ids.get(thread_idx % core_ids.len()) {
+                    if let Some(core_id) = selected_cores.get(thread_idx % selected_cores.len()) {
                         core_affinity::set_for_current(*core_id);
                     }
                 })
                 .build_global();
-            println!(" Optimized Thread Pool initialized and pinned to {} physical cores.", physical_cores);
+            println!(
+                " Optimized Thread Pool initialized and pinned to {} cores (of {} logical).",
+                target_threads,
+                core_ids.len()
+            );
         }
-        let mut weights = ModelLoader::load_safetensors(model_path).expect("Failed to load model");
+
+        let mut weights =
+            ModelLoader::load_safetensors_q4(model_path).expect("Failed to load model");
         let tokenizer = Tokenizer::load(tokenizer_path).expect("Failed to load tokenizer");
 
-        // Use local macros instead of closures to avoid borrow checker overlap on `weights`
         macro_rules! get_linear {
             ($name:expr) => {{
-                let q8_weight = match weights
+                let weight = weights
                     .remove($name)
-                    .unwrap_or_else(|| panic!("Missing weight: {}", $name))
-                {
-                    LoadedWeight::Q8(q) => q,
-                    _ => panic!("Expected Q8 Quantized Tensor for {}", $name),
-                };
+                    .unwrap_or_else(|| panic!("Missing weight: {}", $name));
 
                 let bias_name = $name.replace(".weight", ".bias");
-                let bias = if let Some(b) = weights.remove(&bias_name) {
-                    match b {
-                        LoadedWeight::Fp32(t) => t,
-                        _ => panic!("Expected FP32 Tensor for bias {}", bias_name),
-                    }
-                } else {
-                    let out_features = q8_weight.shape.dims()[0];
-                    Tensor::zeroes(vec![out_features])
-                };
+                let bias = weights.remove(&bias_name).map(|b| match b {
+                    LoadedWeight::Fp32(t) => t,
+                    _ => panic!("Expected FP32 Tensor for bias {}", bias_name),
+                });
 
-                Linear::new(q8_weight, bias)
+                match weight {
+                    LoadedWeight::Q4(q) => Linear::new_q4(q, bias),
+                    LoadedWeight::Q8(q) => Linear::new(q, bias),
+                    _ => panic!("Expected Q4 or Q8 Quantized Tensor for {}", $name),
+                }
             }};
         }
 
@@ -125,45 +145,121 @@ impl LlmEngine {
 
         println!(" Built {} Transformer Layers.", blocks.len());
 
-        // Extract embed_tokens EXACTLY ONCE
         let embed_weight = get_fp32!("model.embed_tokens.weight");
+        let vocab_size = embed_weight.shape.dims()[0];
+        let hidden_size = embed_weight.shape.dims()[1];
+
+        let config = if let Some(path) = config_path {
+            ModelConfig::from_file(path).expect("Failed to load model config.json")
+        } else {
+            ModelConfig {
+                hidden_size,
+                intermediate_size: blocks[0].ffn_gate.weight.out_features(),
+                num_hidden_layers: blocks.len(),
+                num_attention_heads: 15,
+                num_key_value_heads: 5,
+                vocab_size,
+                rms_norm_eps: 1e-5,
+                rope_theta: 10000.0,
+                rope_scaling: None,
+                eos_token_id: serde_json::json!(2),
+            }
+        };
+
+        let rope_inv_freq = config.build_rope_inv_freq();
+        let eos_ids = config.eos_token_ids();
 
         let lm_head = if weights.contains_key("lm_head.weight") {
             get_linear!("lm_head.weight")
         } else {
             println!(" Tied Embeddings detected! Re-using embed_tokens for lm_head.");
-            let raw_embed = &embed_weight; 
-            
-            // SafeTensors stores embed_tokens as [vocab_size, hidden_dim].
-            // This is EXACTLY the shape lm_head needs! No transpose required!
-            let q8_lm_head = tensor::quant::QuantizedTensorQ8_0::quantize(raw_embed);
-            
-            let bias = Tensor::zeroes(vec![raw_embed.shape.dims()[0]]); // vocab_size
-            Linear::new(q8_lm_head, bias)
+            let q4_lm_head = tensor::q4::QuantizedTensorQ4_0::quantize(&embed_weight);
+            Linear::new_q4(q4_lm_head, None)
         };
 
         Self {
             tokenizer,
-            embedding: Embedding { weight: embed_weight }, // Safely consumes the original here
+            embedding: Embedding {
+                weight: embed_weight,
+            },
             blocks,
             final_norm: get_fp32!("model.norm.weight"),
             lm_head,
+            config,
+            rope_inv_freq,
+            eos_ids,
         }
     }
 
-    pub fn generate_streaming<F>(&self, prompt: &str, config: GenerationConfig, mut on_token: F) -> GenerationOutput 
+    fn is_eos(&self, token_id: u32, word: &str) -> bool {
+        self.eos_ids.contains(&token_id)
+            || token_id == 0
+            || token_id == 2
+            || word.contains("<|im_end|>")
+            || word.contains("<|endoftext|>")
+            || word.contains("<|eot_id|>")
+            || word.contains("<|end_of_text|>")
+    }
+
+    /// Batched Prefill (M > 1): runs all `tokens` through all layers in one GEMM pass
+    /// and returns the [1, vocab_size] logits tensor for the final token (row M - 1).
+    pub fn prefill_batch(&self, tokens: &[u32], kv_cache: &mut KVCache) -> Tensor {
+        let m = tokens.len();
+        let start_pos = kv_cache.current_seq_len;
+        let hidden_dim = self.config.hidden_size;
+
+        // 1. Gather embeddings into a flat [M, hidden_dim] tensor
+        let mut batch_data = Vec::with_capacity(m * hidden_dim);
+        for &tok_id in tokens {
+            let row = self.embedding.forward(tok_id as usize);
+            batch_data.extend_from_slice(&row.data);
+        }
+        let mut hidden_states = Tensor::new(batch_data, vec![m, hidden_dim]).unwrap();
+
+        // 2. Run all Transformer layers in batched mode
+        for (i, block) in self.blocks.iter().enumerate() {
+            hidden_states = block
+                .forward_batch(
+                    &hidden_states,
+                    start_pos,
+                    i,
+                    kv_cache,
+                    &self.rope_inv_freq,
+                    self.config.rms_norm_eps,
+                )
+                .unwrap();
+        }
+        kv_cache.current_seq_len += m;
+
+        // 3. Final norm + lm_head on the last token only (row M - 1)
+        let last_start = (m - 1) * hidden_dim;
+        let last_row = Tensor::new(
+            hidden_states.data[last_start..last_start + hidden_dim].to_vec(),
+            vec![1, hidden_dim],
+        )
+        .unwrap();
+        let last_norm = last_row
+            .rms_norm(&self.final_norm, self.config.rms_norm_eps)
+            .unwrap();
+        self.lm_head.forward(&last_norm).unwrap()
+    }
+
+    pub fn generate_streaming<F>(
+        &self,
+        prompt: &str,
+        config: GenerationConfig,
+        mut on_token: F,
+    ) -> GenerationOutput
     where
-        F: FnMut(&str) -> bool
+        F: FnMut(&str) -> bool,
     {
         let mut tokens = self.tokenizer.encode(prompt);
         let prompt_len = tokens.len();
         let num_layers = self.blocks.len();
-        
-        // Give the cache a 2048 token max capacity boundary!
-        let mut kv_cache = KVCache::new(num_layers, 2048); 
-        
+        let head_dim = self.config.hidden_size / self.config.num_attention_heads;
+        let mut kv_cache = KVCache::new(num_layers, 2048, head_dim);
+
         let start_time = std::time::Instant::now();
-        let mut ttft_ms = 0;
         let mut generated_count = 0;
         let mut output_text = String::new();
 
@@ -178,71 +274,94 @@ impl LlmEngine {
             };
         }
 
-        // 1. PREFILL PHASE
-        for pos in 0..prompt_len {
-            let token_id = tokens[pos];
-            let mut hidden_state = self.embedding.forward(token_id as usize);
-            
-            for (i, block) in self.blocks.iter().enumerate() {
-                hidden_state = block.forward(&hidden_state, pos, i, &mut kv_cache).unwrap();
+        // 1. BATCHED PREFILL PHASE (M > 1)
+        let logits = self.prefill_batch(&tokens, &mut kv_cache);
+        let next_token = Sampler::sample(&logits, &config, &tokens);
+        let next_word = self.tokenizer.decode(next_token);
+        let ttft_ms = start_time.elapsed().as_millis() as u64;
+
+        let kv_dim = self.config.num_key_value_heads * head_dim;
+        let bytes_per_token = 2 * num_layers * kv_dim * 4;
+
+        if !self.is_eos(next_token, &next_word) {
+            output_text.push_str(&next_word);
+            tokens.push(next_token);
+            generated_count += 1;
+            if !on_token(&next_word) {
+                return GenerationOutput {
+                    text: output_text,
+                    prompt_tokens: prompt_len,
+                    completion_tokens: generated_count,
+                    ttft_ms,
+                    total_latency_ms: start_time.elapsed().as_millis() as u64,
+                    kv_memory_mb: (bytes_per_token * tokens.len()) as f32 / (1024.0 * 1024.0),
+                };
             }
-            
-            // CRITICAL: Increment the cache clock AFTER all layers process the token
-            kv_cache.current_seq_len += 1; 
-            
-            if pos == prompt_len - 1 {
-                hidden_state = hidden_state.rms_norm(&self.final_norm, 1e-5).unwrap();
-                let logits = self.lm_head.forward(&hidden_state).unwrap();
-                let next_token = Sampler::sample(&logits, &config, &tokens);
-                let next_word = self.tokenizer.decode(next_token);
-                
-                ttft_ms = start_time.elapsed().as_millis() as u64;
-                if next_token != 0 && next_token != 2 && !next_word.contains("<|im_end|>") {
-                    output_text.push_str(&next_word);
-                    tokens.push(next_token);
-                    generated_count += 1;
-                    if !on_token(&next_word) {
-                        // Early stop requested
-                        let hidden_dim = self.final_norm.shape.dims()[0];
-                        let bytes_per_token = 2 * num_layers * hidden_dim * 4;
-                        return GenerationOutput {
-                            text: output_text,
-                            prompt_tokens: prompt_len,
-                            completion_tokens: generated_count,
-                            ttft_ms,
-                            total_latency_ms: start_time.elapsed().as_millis() as u64,
-                            kv_memory_mb: (bytes_per_token * tokens.len()) as f32 / (1024.0 * 1024.0),
-                        };
-                    }
-                }
-            }
+        } else {
+            return GenerationOutput {
+                text: output_text,
+                prompt_tokens: prompt_len,
+                completion_tokens: 0,
+                ttft_ms,
+                total_latency_ms: start_time.elapsed().as_millis() as u64,
+                kv_memory_mb: (bytes_per_token * tokens.len()) as f32 / (1024.0 * 1024.0),
+            };
         }
 
-        // 2. DECODE PHASE
+        // 2. DECODE PHASE (M = 1) — zero per-token / per-layer heap allocations
+        let intermediate_dim = self.blocks[0].ffn_gate.weight.out_features();
+        let mut scratch = tensor::nn::DecodeScratch::new(
+            self.config.hidden_size,
+            kv_dim,
+            intermediate_dim,
+            self.config.vocab_size,
+            2048,
+        )
+        .unwrap();
+
         for _ in 0..config.max_tokens {
             let token_id = *tokens.last().unwrap();
             let pos = tokens.len() - 1;
-            
-            let mut hidden_state = self.embedding.forward(token_id as usize);
-            
+
+            let embed_row = self.embedding.forward(token_id as usize);
+            scratch.x_curr.data.copy_from_slice(&embed_row.data);
+
             for (i, block) in self.blocks.iter().enumerate() {
-                hidden_state = block.forward(&hidden_state, pos, i, &mut kv_cache).unwrap();
+                block
+                    .forward_scratch(
+                        pos,
+                        i,
+                        &mut kv_cache,
+                        &self.rope_inv_freq,
+                        self.config.rms_norm_eps,
+                        &mut scratch,
+                    )
+                    .unwrap();
             }
-            
-            // CRITICAL: Increment the cache clock AFTER all layers process the token
             kv_cache.current_seq_len += 1;
-            
-            hidden_state = hidden_state.rms_norm(&self.final_norm, 1e-5).unwrap();
-            let logits = self.lm_head.forward(&hidden_state).unwrap();
-            
-            let next_token = Sampler::sample(&logits, &config, &tokens);
+
+            // Final norm into scratch.x_norm, then GEMV directly into scratch.logits
+            let dim = scratch.x_curr.data.len();
+            let mut ss = 0.0f32;
+            for &val in &scratch.x_curr.data {
+                ss += val * val;
+            }
+            let inv_rms = 1.0 / ((ss / dim as f32) + self.config.rms_norm_eps).sqrt();
+            for i in 0..dim {
+                scratch.x_norm.data[i] = scratch.x_curr.data[i] * inv_rms * self.final_norm.data[i];
+            }
+
+            self.lm_head
+                .forward_gemv_into(&scratch.x_norm.data, &mut scratch.logits.data)
+                .unwrap();
+
+            let next_token = Sampler::sample(&scratch.logits, &config, &tokens);
             let next_word = self.tokenizer.decode(next_token);
-            
-            // Core engine should ONLY stop on EOS tokens or max_tokens
-            if next_token == 0 || next_token == 2 || next_word.contains("<|im_end|>") || next_word.contains("<|endoftext|>") {
+
+            if self.is_eos(next_token, &next_word) {
                 break;
             }
-            
+
             output_text.push_str(&next_word);
             tokens.push(next_token);
             generated_count += 1;
@@ -250,9 +369,6 @@ impl LlmEngine {
                 break;
             }
         }
-
-        let hidden_dim = self.final_norm.shape.dims()[0];
-        let bytes_per_token = 2 * num_layers * hidden_dim * 4;
         let total_kv_mb = (bytes_per_token * tokens.len()) as f32 / (1024.0 * 1024.0);
 
         GenerationOutput {
@@ -265,75 +381,24 @@ impl LlmEngine {
         }
     }
 
-    /// Greedy argmax over a [1, vocab_size] logits tensor.
-    fn greedy_token(logits: &Tensor) -> u32 {
-        logits
-            .data
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-            .map(|(idx, _)| idx as u32)
-            .unwrap_or(0)
-    }
-
-    fn is_eos(&self, token_id: u32, word: &str) -> bool {
-        token_id == 0
-            || token_id == 2
-            || word.contains("<|im_end|>")
-            || word.contains("<|endoftext|>")
-    }
-
-    /// Runs a single token through all layers, advances `kv_cache`, and returns the greedy next token.
-    fn forward_single_token(&self, token_id: u32, kv_cache: &mut KVCache) -> u32 {
-        let pos = kv_cache.current_seq_len;
-        let mut hidden_state = self.embedding.forward(token_id as usize);
-
-        for (i, block) in self.blocks.iter().enumerate() {
-            hidden_state = block.forward(&hidden_state, pos, i, kv_cache).unwrap();
-        }
-        kv_cache.current_seq_len += 1;
-
-        hidden_state = hidden_state.rms_norm(&self.final_norm, 1e-5).unwrap();
-        let logits = self.lm_head.forward(&hidden_state).unwrap();
-        Self::greedy_token(&logits)
-    }
-
-    /// Prefills a slice of tokens into `kv_cache` without computing final logits.
-    fn prefill_tokens(&self, tokens: &[u32], kv_cache: &mut KVCache) {
-        for &token_id in tokens {
-            let pos = kv_cache.current_seq_len;
-            let mut hidden_state = self.embedding.forward(token_id as usize);
-            for (i, block) in self.blocks.iter().enumerate() {
-                hidden_state = block.forward(&hidden_state, pos, i, kv_cache).unwrap();
-            }
-            kv_cache.current_seq_len += 1;
-        }
-    }
-
-    /// Verifies a batch of tokens sequentially (ready to swap for parallel GEMM prefill later).
-    fn forward_batch(&self, tokens: &[u32], kv_cache: &mut KVCache) -> Vec<u32> {
-        let mut predictions = Vec::with_capacity(tokens.len());
-        for &token_id in tokens {
-            predictions.push(self.forward_single_token(token_id, kv_cache));
-        }
-        predictions
-    }
-
     pub fn generate_speculative(
         draft_engine: &LlmEngine,
         target_engine: &LlmEngine,
         prompt: &str,
-        k_drafts: usize, // e.g., 4
+        k_drafts: usize,
     ) {
         let prompt_tokens = draft_engine.tokenizer.encode(prompt);
         if prompt_tokens.is_empty() {
             return;
         }
 
-        let mut draft_kv = KVCache::new(draft_engine.blocks.len(), 2048);
-        let mut target_kv = KVCache::new(target_engine.blocks.len(), 2048);
+        let draft_head_dim =
+            draft_engine.config.hidden_size / draft_engine.config.num_attention_heads;
+        let target_head_dim =
+            target_engine.config.hidden_size / target_engine.config.num_attention_heads;
+        let mut draft_kv = KVCache::new(draft_engine.blocks.len(), 2048, draft_head_dim);
+        let mut target_kv = KVCache::new(target_engine.blocks.len(), 2048, target_head_dim);
 
-        // Prefill all prompt tokens except the last one; the last token kicks off the loop
         if prompt_tokens.len() > 1 {
             let prefix = &prompt_tokens[..prompt_tokens.len() - 1];
             target_engine.prefill_tokens(prefix, &mut target_kv);
@@ -346,7 +411,6 @@ impl LlmEngine {
         while generated_count < 200 {
             let base_seq_len = target_kv.current_seq_len;
 
-            // --- PHASE 1: DRAFTING ---
             let mut draft_predictions = Vec::with_capacity(k_drafts);
             let mut draft_input = last_token;
             for _ in 0..k_drafts {
@@ -355,15 +419,12 @@ impl LlmEngine {
                 draft_input = next_token;
             }
 
-            // --- PHASE 2: VERIFICATION ---
-            // Target evaluates [last_token, d1, ..., dk] -> outputs k+1 predictions
             let mut verify_inputs = Vec::with_capacity(k_drafts + 1);
             verify_inputs.push(last_token);
             verify_inputs.extend_from_slice(&draft_predictions);
 
             let target_predictions = target_engine.forward_batch(&verify_inputs, &mut target_kv);
 
-            // --- PHASE 3: ACCEPTANCE & ROLLBACK ---
             let mut accepted_count = 0;
             let mut hit_eos = false;
 
@@ -396,12 +457,10 @@ impl LlmEngine {
             print!("{}", correction_word);
             io::stdout().flush().unwrap();
 
-            // Sync both KV caches to [base_seq_len + last_token + accepted drafts]
             let valid_len = base_seq_len + 1 + accepted_count;
             target_kv.rewind(valid_len);
 
             if accepted_count == k_drafts {
-                // Draft only ran up to d_{k-1}, so feed d_k to match target_kv length
                 draft_engine.forward_single_token(draft_predictions[k_drafts - 1], &mut draft_kv);
             } else {
                 draft_kv.rewind(valid_len);
@@ -412,13 +471,69 @@ impl LlmEngine {
         }
     }
 
+    fn greedy_token(logits: &Tensor) -> u32 {
+        logits
+            .data
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(idx, _)| idx as u32)
+            .unwrap_or(0)
+    }
+
+    fn forward_single_token(&self, token_id: u32, kv_cache: &mut KVCache) -> u32 {
+        let pos = kv_cache.current_seq_len;
+        let mut hidden_state = self.embedding.forward(token_id as usize);
+
+        for (i, block) in self.blocks.iter().enumerate() {
+            hidden_state = block
+                .forward(
+                    &hidden_state,
+                    pos,
+                    i,
+                    kv_cache,
+                    &self.rope_inv_freq,
+                    self.config.rms_norm_eps,
+                )
+                .unwrap();
+        }
+        kv_cache.current_seq_len += 1;
+
+        hidden_state = hidden_state
+            .rms_norm(&self.final_norm, self.config.rms_norm_eps)
+            .unwrap();
+        let logits = self.lm_head.forward(&hidden_state).unwrap();
+        Self::greedy_token(&logits)
+    }
+
+    fn prefill_tokens(&self, tokens: &[u32], kv_cache: &mut KVCache) {
+        if !tokens.is_empty() {
+            let _ = self.prefill_batch(tokens, kv_cache);
+        }
+    }
+
+    fn forward_batch(&self, tokens: &[u32], kv_cache: &mut KVCache) -> Vec<u32> {
+        let mut predictions = Vec::with_capacity(tokens.len());
+        for &token_id in tokens {
+            predictions.push(self.forward_single_token(token_id, kv_cache));
+        }
+        predictions
+    }
+
     pub fn generate_for_api(&self, prompt: &str, config: GenerationConfig) -> GenerationOutput {
         self.generate_streaming(prompt, config, |_| true)
     }
 
     pub fn generate(&self, prompt: &str, config: GenerationConfig) {
-        let formatted_prompt = if prompt.contains("<|im_start|>") {
+        let formatted_prompt = if prompt.contains("<|im_start|>")
+            || prompt.contains("<|start_header_id|>")
+        {
             prompt.to_string()
+        } else if self.config.vocab_size >= 128256 {
+            format!(
+                "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are a helpful, concise programming and AI assistant.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n{}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+                prompt
+            )
         } else {
             format!(
                 "<|im_start|>system\nYou are a helpful, concise programming and AI assistant.<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
@@ -435,9 +550,17 @@ impl LlmEngine {
             io::stdout().flush().unwrap();
             true
         });
+        let decode_ms = output.total_latency_ms.saturating_sub(output.ttft_ms);
+        let tok_per_sec = if decode_ms > 0 {
+            (output.completion_tokens as f64) / (decode_ms as f64 / 1000.0)
+        } else {
+            0.0
+        };
+
         println!("\n--------------------------------------------------");
         println!(" Performance Benchmarks:");
-        println!("   - Latency: {:.2} ms", output.total_latency_ms);
-        println!("   - Memory:  {:.2} MB", output.kv_memory_mb);
-    }
+        println!("   - TTFT:    {} ms ({} prompt tok)", output.ttft_ms, output.prompt_tokens);
+        println!("   - Decode:  {} tok in {} ms ({:.2} tok/s)", output.completion_tokens, decode_ms, tok_per_sec);
+        println!("   - Latency: {} ms", output.total_latency_ms);
+        println!("   - Memory:  {:.2} MB", output.kv_memory_mb);    }
 }

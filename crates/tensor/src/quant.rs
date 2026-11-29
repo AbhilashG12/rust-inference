@@ -99,7 +99,7 @@ impl QuantizedTensorQ8_0 {
     /// Blazing fast, Coarse-Grained Multi-threaded Vector-Matrix multiplication (M=1)
     pub fn vec_mat_mul(&self, x: &Tensor) -> Result<Tensor> {
         let _prof = crate::profiler::ProfileScope::new("VecMatMul_Q8");
-        
+
         let k = *x.shape.dims().last().unwrap();
         let n = self.shape.dims()[0];
         let weight_k = self.shape.dims()[1];
@@ -122,26 +122,31 @@ impl QuantizedTensorQ8_0 {
         let physical_cores = rayon::current_num_threads();
         let chunk_size = (n + physical_cores - 1) / physical_cores; // Round up division
 
-        out_data.par_chunks_mut(chunk_size).enumerate().for_each(|(chunk_idx, out_chunk)| {
-            let start_row = chunk_idx * chunk_size;
+        out_data
+            .par_chunks_mut(chunk_size)
+            .enumerate()
+            .for_each(|(chunk_idx, out_chunk)| {
+                let start_row = chunk_idx * chunk_size;
 
-            for (i, out_val) in out_chunk.iter_mut().enumerate() {
-                let global_row = start_row + i;
-                
-                // Safety bound in case the matrix rows don't divide perfectly by core count
-                if global_row >= n { break; } 
+                for (i, out_val) in out_chunk.iter_mut().enumerate() {
+                    let global_row = start_row + i;
 
-                let mut row_sum = 0.0;
-                let row_block_start = global_row * num_blocks_per_row;
-                
-                for b in 0..num_blocks_per_row {
-                    let weight_block = &self.blocks[row_block_start + b];
-                    let act_block = &x_q8.blocks[b];
-                    row_sum += weight_block.dot_q8(act_block);
+                    // Safety bound in case the matrix rows don't divide perfectly by core count
+                    if global_row >= n {
+                        break;
+                    }
+
+                    let mut row_sum = 0.0;
+                    let row_block_start = global_row * num_blocks_per_row;
+
+                    for b in 0..num_blocks_per_row {
+                        let weight_block = &self.blocks[row_block_start + b];
+                        let act_block = &x_q8.blocks[b];
+                        row_sum += weight_block.dot_q8(act_block);
+                    }
+                    *out_val = row_sum;
                 }
-                *out_val = row_sum;
-            }
-        });
+            });
 
         Ok(Tensor::new(out_data, vec![1, n]).unwrap())
     }

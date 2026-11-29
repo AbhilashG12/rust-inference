@@ -2,8 +2,9 @@ use memmap2::MmapOptions;
 use safetensors::SafeTensors;
 use std::collections::HashMap;
 use std::fs::File;
-use tensor::tensor::Tensor;
+use tensor::q4::QuantizedTensorQ4_0;
 use tensor::quant::QuantizedTensorQ8_0;
+use tensor::tensor::Tensor;
 use thiserror::Error;
 
 #[derive(Error, Debug)]
@@ -19,12 +20,24 @@ pub enum LoaderError {
 pub enum LoadedWeight {
     Fp32(Tensor),
     Q8(QuantizedTensorQ8_0),
+    Q4(QuantizedTensorQ4_0),
 }
 
 pub struct ModelLoader;
 
 impl ModelLoader {
     pub fn load_safetensors(path: &str) -> Result<HashMap<String, LoadedWeight>, LoaderError> {
+        Self::load_safetensors_with_quant(path, false)
+    }
+
+    pub fn load_safetensors_q4(path: &str) -> Result<HashMap<String, LoadedWeight>, LoaderError> {
+        Self::load_safetensors_with_quant(path, true)
+    }
+
+    fn load_safetensors_with_quant(
+        path: &str,
+        use_q4: bool,
+    ) -> Result<HashMap<String, LoadedWeight>, LoaderError> {
         let file = File::open(path)?;
         let mmap = unsafe { MmapOptions::new().map(&file)? };
 
@@ -67,17 +80,21 @@ impl ModelLoader {
                     })
                     .collect(),
                 _ => {
-        println!("   - Skipping tensor '{}' (Unsupported dtype)", name);
-        continue;
-    }
+                    println!("   - Skipping tensor '{}' (Unsupported dtype)", name);
+                    continue;
+                }
             };
 
             let raw_tensor = Tensor::new(data, shape).map_err(|_| LoaderError::EngineError)?;
 
-            // Do NOT transpose here anymore! Keep native [out, in] layout for SIMD vector math!
             if raw_tensor.shape.rank() == 2 && !name.contains("embed") {
-                let quantized_tensor = QuantizedTensorQ8_0::quantize(&raw_tensor);
-                tensors.insert(name.to_string(), LoadedWeight::Q8(quantized_tensor));
+                if use_q4 && raw_tensor.shape.dims()[1] % 32 == 0 {
+                    let quantized_tensor = QuantizedTensorQ4_0::quantize(&raw_tensor);
+                    tensors.insert(name.to_string(), LoadedWeight::Q4(quantized_tensor));
+                } else {
+                    let quantized_tensor = QuantizedTensorQ8_0::quantize(&raw_tensor);
+                    tensors.insert(name.to_string(), LoadedWeight::Q8(quantized_tensor));
+                }
             } else {
                 tensors.insert(name.to_string(), LoadedWeight::Fp32(raw_tensor));
             }

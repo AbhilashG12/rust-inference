@@ -1,6 +1,6 @@
 use crate::error::{Result, TensorError};
-use crate::shape::Shape;
 use crate::profiler::ProfileScope;
+use crate::shape::Shape;
 #[derive(Debug, Clone)]
 pub struct Tensor {
     pub data: Vec<f32>,
@@ -46,7 +46,7 @@ impl Tensor {
         for i in 0..seq_len {
             let offset = i * hidden_dim;
             let row = &self.data[offset..offset + hidden_dim];
-            
+
             let mean = row.iter().sum::<f32>() / hidden_dim as f32;
             let var = row.iter().map(|x| (x - mean).powi(2)).sum::<f32>() / hidden_dim as f32;
             let std = (var + eps).sqrt();
@@ -70,9 +70,14 @@ impl Tensor {
         Tensor::new(out, self.shape.dims().to_vec())
     }
 
-    /// Bi-directional Attention. 
+    /// Bi-directional Attention.
     /// No Causal Mask. No KV Cache. Every token looks at every other token.
-    pub fn attention_bidirectional(q: &Tensor, k: &Tensor, v: &Tensor, num_heads: usize) -> Result<Self> {
+    pub fn attention_bidirectional(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        num_heads: usize,
+    ) -> Result<Self> {
         let seq_len = q.shape.dims()[0];
         let hidden_dim = q.shape.dims()[1];
         let head_dim = hidden_dim / num_heads;
@@ -129,10 +134,10 @@ impl Tensor {
         let head_dim = kv_cache.head_dim;
         let num_q_heads = features / head_dim;
         let num_kv_heads = kv_cache.num_kv_heads;
-        
+
         // This solves GQA (Grouped Query Attention) mathematically without memory copies!
-        let q_per_kv = num_q_heads / num_kv_heads; 
-        
+        let q_per_kv = num_q_heads / num_kv_heads;
+
         let scale = 1.0 / (head_dim as f32).sqrt();
         let seq_len = kv_cache.current_seq_len + 1; // Include the token we just appended
 
@@ -143,7 +148,7 @@ impl Tensor {
             let q_offset = h * head_dim;
 
             let k_head_offset = layer_idx * (num_kv_heads * head_dim * kv_cache.max_seq_len)
-                              + kv_h * (head_dim * kv_cache.max_seq_len);
+                + kv_h * (head_dim * kv_cache.max_seq_len);
 
             let mut scores = vec![0.0; seq_len];
 
@@ -159,7 +164,9 @@ impl Tensor {
             // 2. Local Head Softmax
             let mut max_val = f32::NEG_INFINITY;
             for t in 0..seq_len {
-                if scores[t] > max_val { max_val = scores[t]; }
+                if scores[t] > max_val {
+                    max_val = scores[t];
+                }
             }
             let mut sum_exp = 0.0;
             for t in 0..seq_len {
@@ -173,7 +180,7 @@ impl Tensor {
 
             // 3. Scores * V (Inner loop over 'd' is perfectly contiguous!)
             let v_head_offset = layer_idx * (num_kv_heads * kv_cache.max_seq_len * head_dim)
-                              + kv_h * (kv_cache.max_seq_len * head_dim);
+                + kv_h * (kv_cache.max_seq_len * head_dim);
 
             for t in 0..seq_len {
                 let score = scores[t];
@@ -185,6 +192,72 @@ impl Tensor {
         }
 
         Ok(Tensor::new(out_data, vec![1, features]).unwrap())
+    }
+
+    pub fn attention_kv_cached_into(
+        q: &[f32],
+        layer_idx: usize,
+        kv_cache: &crate::cache::KVCache,
+        out_data: &mut [f32],
+        scores_buf: &mut [f32],
+    ) {
+        let features = q.len();
+        let head_dim = kv_cache.head_dim;
+        let num_q_heads = features / head_dim;
+        let num_kv_heads = kv_cache.num_kv_heads;
+        let q_per_kv = num_q_heads / num_kv_heads;
+
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let seq_len = kv_cache.current_seq_len + 1;
+
+        out_data.fill(0.0);
+        let scores = &mut scores_buf[..seq_len];
+
+        for h in 0..num_q_heads {
+            let kv_h = h / q_per_kv;
+            let q_offset = h * head_dim;
+
+            let k_head_offset = layer_idx * (num_kv_heads * head_dim * kv_cache.max_seq_len)
+                + kv_h * (head_dim * kv_cache.max_seq_len);
+
+            scores.fill(0.0);
+
+            for d in 0..head_dim {
+                let q_val = q[q_offset + d] * scale;
+                let k_d_offset = k_head_offset + d * kv_cache.max_seq_len;
+                for t in 0..seq_len {
+                    scores[t] += q_val * kv_cache.k_cache[k_d_offset + t];
+                }
+            }
+
+            let mut max_val = f32::NEG_INFINITY;
+            for t in 0..seq_len {
+                if scores[t] > max_val {
+                    max_val = scores[t];
+                }
+            }
+            let mut sum_exp = 0.0;
+            for t in 0..seq_len {
+                let exp_val = (scores[t] - max_val).exp();
+                scores[t] = exp_val;
+                sum_exp += exp_val;
+            }
+            let inv_sum = 1.0 / sum_exp;
+            for t in 0..seq_len {
+                scores[t] *= inv_sum;
+            }
+
+            let v_head_offset = layer_idx * (num_kv_heads * kv_cache.max_seq_len * head_dim)
+                + kv_h * (kv_cache.max_seq_len * head_dim);
+
+            for t in 0..seq_len {
+                let score = scores[t];
+                let v_t_offset = v_head_offset + t * head_dim;
+                for d in 0..head_dim {
+                    out_data[q_offset + d] += score * kv_cache.v_cache[v_t_offset + d];
+                }
+            }
+        }
     }
 
     pub fn compute_strides(dims: &[usize]) -> Vec<usize> {

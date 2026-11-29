@@ -1,7 +1,7 @@
-use tensor::tensor::Tensor;
-use tensor::nn::Linear;
 use crate::loader::{LoadedWeight, ModelLoader};
 use crate::tokenizer::Tokenizer;
+use tensor::nn::Linear;
+use tensor::tensor::Tensor;
 
 pub struct BertBlock {
     pub q_proj: Linear,
@@ -10,12 +10,12 @@ pub struct BertBlock {
     pub o_proj: Linear,
     pub norm1_weight: Tensor,
     pub norm1_bias: Tensor,
-    
+
     pub intermediate_proj: Linear, // Expands hidden dim
     pub output_proj: Linear,       // Shrinks back
     pub norm2_weight: Tensor,
     pub norm2_bias: Tensor,
-    
+
     pub num_heads: usize,
 }
 
@@ -26,14 +26,14 @@ impl BertBlock {
         let seq_len = x.shape.dims()[0];
         let hidden_dim = x.shape.dims()[1];
         let mut out = Vec::new();
-        
+
         for i in 0..seq_len {
-            let row = x.data[i * hidden_dim .. (i + 1) * hidden_dim].to_vec();
+            let row = x.data[i * hidden_dim..(i + 1) * hidden_dim].to_vec();
             let row_tensor = Tensor::new(row, vec![1, hidden_dim])?;
             let res = proj.forward(&row_tensor)?;
             out.extend_from_slice(&res.data);
         }
-        
+
         let out_dim = out.len() / seq_len;
         Tensor::new(out, vec![seq_len, out_dim])
     }
@@ -43,10 +43,10 @@ impl BertBlock {
         let q = self.run_linear(&self.q_proj, x)?;
         let k = self.run_linear(&self.k_proj, x)?;
         let v = self.run_linear(&self.v_proj, x)?;
-        
+
         let attn_out = Tensor::attention_bidirectional(&q, &k, &v, self.num_heads)?;
         let proj_out = self.run_linear(&self.o_proj, &attn_out)?;
-        
+
         // 2. Residual & LayerNorm 1
         let residual_1 = x.add(&proj_out)?;
         let norm_1 = residual_1.layer_norm(&self.norm1_weight, &self.norm1_bias, 1e-12)?;
@@ -75,7 +75,8 @@ pub struct EmbedderEngine {
 impl EmbedderEngine {
     pub fn load(model_path: &str, tokenizer_path: &str) -> Self {
         println!(" Loading Embedder weights...");
-        let mut weights = ModelLoader::load_safetensors(model_path).expect("Failed to load Embedder");
+        let mut weights =
+            ModelLoader::load_safetensors(model_path).expect("Failed to load Embedder");
         let tokenizer = Tokenizer::load(tokenizer_path).expect("Failed to load tokenizer");
 
         // Similar macro helpers as the LLM engine...
@@ -89,12 +90,21 @@ impl EmbedderEngine {
         }
         macro_rules! get_linear {
             ($name:expr) => {{
-                let w = match weights.remove($name).unwrap() {
-                    LoadedWeight::Q8(q) => q,
-                    _ => panic!("Expected Q8 Tensor"),
-                };
-                let b = get_fp32!(&$name.replace(".weight", ".bias"));
-                Linear::new(w, b)
+                let weight = weights
+                    .remove($name)
+                    .unwrap_or_else(|| panic!("Missing weight: {}", $name));
+
+                let bias_name = $name.replace(".weight", ".bias");
+                let bias = weights.remove(&bias_name).map(|b| match b {
+                    LoadedWeight::Fp32(t) => t,
+                    _ => panic!("Expected FP32 Tensor for bias {}", bias_name),
+                });
+
+                match weight {
+                    LoadedWeight::Q4(q) => Linear::new_q4(q, bias),
+                    LoadedWeight::Q8(q) => Linear::new(q, bias),
+                    _ => panic!("Expected Q4 or Q8 Quantized Tensor for {}", $name),
+                }
             }};
         }
 
@@ -103,19 +113,48 @@ impl EmbedderEngine {
 
         loop {
             let q_name = format!("encoder.layer.{}.attention.self.query.weight", layer_idx);
-            if !weights.contains_key(&q_name) { break; }
+            if !weights.contains_key(&q_name) {
+                break;
+            }
 
             blocks.push(BertBlock {
                 q_proj: get_linear!(&q_name),
-                k_proj: get_linear!(&format!("encoder.layer.{}.attention.self.key.weight", layer_idx)),
-                v_proj: get_linear!(&format!("encoder.layer.{}.attention.self.value.weight", layer_idx)),
-                o_proj: get_linear!(&format!("encoder.layer.{}.attention.output.dense.weight", layer_idx)),
-                norm1_weight: get_fp32!(&format!("encoder.layer.{}.attention.output.LayerNorm.weight", layer_idx)),
-                norm1_bias: get_fp32!(&format!("encoder.layer.{}.attention.output.LayerNorm.bias", layer_idx)),
-                intermediate_proj: get_linear!(&format!("encoder.layer.{}.intermediate.dense.weight", layer_idx)),
-                output_proj: get_linear!(&format!("encoder.layer.{}.output.dense.weight", layer_idx)),
-                norm2_weight: get_fp32!(&format!("encoder.layer.{}.output.LayerNorm.weight", layer_idx)),
-                norm2_bias: get_fp32!(&format!("encoder.layer.{}.output.LayerNorm.bias", layer_idx)),
+                k_proj: get_linear!(&format!(
+                    "encoder.layer.{}.attention.self.key.weight",
+                    layer_idx
+                )),
+                v_proj: get_linear!(&format!(
+                    "encoder.layer.{}.attention.self.value.weight",
+                    layer_idx
+                )),
+                o_proj: get_linear!(&format!(
+                    "encoder.layer.{}.attention.output.dense.weight",
+                    layer_idx
+                )),
+                norm1_weight: get_fp32!(&format!(
+                    "encoder.layer.{}.attention.output.LayerNorm.weight",
+                    layer_idx
+                )),
+                norm1_bias: get_fp32!(&format!(
+                    "encoder.layer.{}.attention.output.LayerNorm.bias",
+                    layer_idx
+                )),
+                intermediate_proj: get_linear!(&format!(
+                    "encoder.layer.{}.intermediate.dense.weight",
+                    layer_idx
+                )),
+                output_proj: get_linear!(&format!(
+                    "encoder.layer.{}.output.dense.weight",
+                    layer_idx
+                )),
+                norm2_weight: get_fp32!(&format!(
+                    "encoder.layer.{}.output.LayerNorm.weight",
+                    layer_idx
+                )),
+                norm2_bias: get_fp32!(&format!(
+                    "encoder.layer.{}.output.LayerNorm.bias",
+                    layer_idx
+                )),
                 num_heads: 12, // MiniLM uses 12 heads
             });
             layer_idx += 1;
@@ -155,10 +194,9 @@ impl EmbedderEngine {
             let target_offset = pos * hidden_dim;
 
             for d in 0..hidden_dim {
-                x_data[target_offset + d] =
-                    self.word_embeddings.data[word_offset + d]
-                        + self.position_embeddings.data[pos_offset + d]
-                        + self.token_type_embeddings.data[d];
+                x_data[target_offset + d] = self.word_embeddings.data[word_offset + d]
+                    + self.position_embeddings.data[pos_offset + d]
+                    + self.token_type_embeddings.data[d];
             }
         }
 

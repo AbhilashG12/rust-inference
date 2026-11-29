@@ -1,9 +1,11 @@
+pub mod avx2_q4;
 pub mod cache;
 pub mod error;
 pub mod kernels;
 pub mod nn;
 pub mod ops;
 pub mod profiler;
+pub mod q4;
 pub mod quant;
 pub mod sampler;
 pub mod shape;

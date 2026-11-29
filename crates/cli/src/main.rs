@@ -1,19 +1,18 @@
 use clap::{Parser, Subcommand};
-use model::LlmEngine;
 use model::embedder::EmbedderEngine;
 use model::rag::{DocumentStore, VectorStore};
 use model::tokenizer::Tokenizer;
+use model::LlmEngine;
+use std::io::{self, Write};
+use std::path::Path;
+use std::time::Instant;
 use tensor::profiler::PROFILER;
 use tensor::sampler::GenerationConfig;
-use std::time::Instant;
-use std::path::Path;
-use std::io::Write;
-use std::io;
 
 #[derive(Parser)]
 #[command(
     name = "rustinfer",
-    version = "1.0",
+    version = "1.1",
     about = "Pure-Rust LLM Inference Engine & Air-Gapped RAG"
 )]
 struct Cli {
@@ -33,15 +32,31 @@ enum Commands {
         #[arg(long, default_value = "smollm_instruct_tokenizer.json")]
         tokenizer: String,
         #[arg(long)]
+        config: Option<String>,
+        #[arg(long)]
         prompt: String,
+        #[arg(long, default_value_t = 0.0)]
+        temp: f32,
+        #[arg(long, default_value_t = 128)]
+        max_tokens: usize,
+        #[arg(long)]
+        threads: Option<usize>,
         #[arg(long, default_value_t = false)]
         profile: bool,
+        #[arg(long)]
+        draft_model: Option<String>,
+        #[arg(long)]
+        draft_config: Option<String>,
+        #[arg(long, default_value_t = 4)]
+        k_drafts: usize,
     },
     Rag {
         #[arg(long, default_value = "smollm-instruct.safetensors")]
         llm: String,
         #[arg(long, default_value = "smollm_instruct_tokenizer.json")]
         llm_tokenizer: String,
+        #[arg(long)]
+        llm_config: Option<String>,
         #[arg(long, default_value = "minilm-l6-v2.safetensors")]
         embedder: String,
         #[arg(long, default_value = "minilm_tokenizer.json")]
@@ -55,6 +70,8 @@ enum Commands {
         #[arg(long, default_value_t = 0.36)]
         threshold: f32,
         #[arg(long)]
+        threads: Option<usize>,
+        #[arg(long)]
         prompt: Option<String>,
     },
 }
@@ -64,32 +81,57 @@ fn main() {
 
     match &cli.command {
         Commands::Inspect { model } => {
-            // [Keep your existing Inspect logic exactly as it is...]
-            println!("🔍 Inspecting Model: {}", model);
+            println!("Inspecting Model: {}", model);
         }
-        
-        Commands::Generate { model, tokenizer, prompt, profile } => {
-            // [Keep your existing Generate logic exactly as it is...]
-            let engine = LlmEngine::load(model, tokenizer);
-            engine.generate(prompt, GenerationConfig::default());
+
+        Commands::Generate {
+            model,
+            tokenizer,
+            config,
+            prompt,
+            temp,
+            max_tokens,
+            threads,
+            profile,
+            draft_model,
+            draft_config,
+            k_drafts,
+        } => {
+            let engine = LlmEngine::load(model, tokenizer, config.as_deref(), *threads);
+            let mut gen_cfg = GenerationConfig::default();
+            gen_cfg.temperature = *temp;
+            gen_cfg.max_tokens = *max_tokens;
+
+            if let Some(draft_path) = draft_model {
+                let draft_engine =
+                    LlmEngine::load(draft_path, tokenizer, draft_config.as_deref(), *threads);
+                LlmEngine::generate_speculative(&draft_engine, &engine, prompt, *k_drafts);
+            } else {
+                engine.generate(prompt, gen_cfg);
+            }
+
             if *profile {
-                if let Ok(prof) = PROFILER.lock() { prof.print_summary(); }
+                if let Ok(prof) = PROFILER.lock() {
+                    prof.print_summary();
+                }
             }
         }
-        
-       Commands::Rag {
+
+        Commands::Rag {
             llm,
             llm_tokenizer,
+            llm_config,
             embedder,
             embedder_tokenizer,
             docs_dir,
             index,
             reindex,
             threshold,
+            threads,
             prompt,
         } => {
             println!("--- [1] Booting Air-Gapped FDE Engine ---");
-            let llm_engine = LlmEngine::load(llm, llm_tokenizer);
+            let llm_engine = LlmEngine::load(llm, llm_tokenizer, llm_config.as_deref(), *threads);
             let embed_engine = EmbedderEngine::load(embedder, embedder_tokenizer);
 
             println!("\n--- [2] Loading Knowledge Base ---");
@@ -100,11 +142,12 @@ fn main() {
             } else {
                 let embed_tok = Tokenizer::load(embedder_tokenizer).unwrap();
                 let mut docs = DocumentStore::new();
-                docs.ingest_directory(docs_dir, &embed_tok, 85,15);
+                docs.ingest_directory(docs_dir, &embed_tok, 85, 15);
 
                 let mut vecs = VectorStore::new();
                 vecs.embed_store(&docs, &embed_engine);
-                vecs.save_index(&docs, index).expect("Failed to save .ridx cache");
+                vecs.save_index(&docs, index)
+                    .expect("Failed to save .ridx cache");
                 println!(" Saved binary index to '{}'.", index);
                 (docs, vecs)
             };
@@ -115,7 +158,14 @@ fn main() {
             );
 
             if let Some(q) = prompt {
-                run_rag_query(&llm_engine, &embed_engine, &doc_store, &vec_store, q, *threshold);
+                run_rag_query(
+                    &llm_engine,
+                    &embed_engine,
+                    &doc_store,
+                    &vec_store,
+                    q,
+                    *threshold,
+                );
             } else {
                 println!("\n--- Interactive Air-Gapped RAG REPL (type 'exit' to quit) ---");
                 let stdin = io::stdin();
@@ -134,7 +184,14 @@ fn main() {
                     if q.eq_ignore_ascii_case("exit") || q.eq_ignore_ascii_case("quit") {
                         break;
                     }
-                    run_rag_query(&llm_engine, &embed_engine, &doc_store, &vec_store, q, *threshold);
+                    run_rag_query(
+                        &llm_engine,
+                        &embed_engine,
+                        &doc_store,
+                        &vec_store,
+                        q,
+                        *threshold,
+                    );
                 }
             }
         }
@@ -193,7 +250,6 @@ fn run_rag_query(
 
     let mut first_token = true;
     let mut generated = String::new();
-    let _stopped = false;
 
     let output = llm_engine.generate_streaming(&augmented_prompt, config, |token| {
         if first_token {

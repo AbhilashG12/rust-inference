@@ -28,24 +28,33 @@ impl DocumentStore {
         Self { chunks: Vec::new() }
     }
 
-   pub fn ingest_directory<P: AsRef<Path>>(
+    pub fn ingest_directory<P: AsRef<Path>>(
         &mut self,
         dir_path: P,
         tokenizer: &Tokenizer,
         chunk_tokens: usize,
         overlap_tokens: usize,
     ) {
-        assert!(chunk_tokens > overlap_tokens, "Chunk size must be greater than overlap");
+        assert!(
+            chunk_tokens > overlap_tokens,
+            "Chunk size must be greater than overlap"
+        );
 
         let path = dir_path.as_ref();
         if !path.exists() || !path.is_dir() {
-            println!(" Warning: Directory {:?} does not exist or is not a folder.", path);
+            println!(
+                " Warning: Directory {:?} does not exist or is not a folder.",
+                path
+            );
             return;
         }
 
         let mut file_paths = Vec::new();
         Self::crawl_directory(path, &mut file_paths);
-        println!(" Found {} files. Ingesting and chunking...", file_paths.len());
+        println!(
+            " Found {} files. Ingesting and chunking...",
+            file_paths.len()
+        );
 
         let mut current_id = self.chunks.len();
 
@@ -55,7 +64,7 @@ impl DocumentStore {
                 if content.trim().is_empty() {
                     continue;
                 }
-                
+
                 let is_csv = file_name.to_lowercase().ends_with(".csv");
                 if is_csv {
                     let mut lines = content.lines().filter(|l| !l.trim().is_empty());
@@ -92,7 +101,10 @@ impl DocumentStore {
             }
         }
 
-        println!(" Successfully ingested {} semantic chunks.", self.chunks.len());
+        println!(
+            " Successfully ingested {} semantic chunks.",
+            self.chunks.len()
+        );
     }
 
     fn crawl_directory(dir: &Path, files: &mut Vec<PathBuf>) {
@@ -171,7 +183,6 @@ impl DocumentStore {
     }
 }
 
-
 #[derive(Debug)]
 struct ScoredChunk {
     pub score: f32,
@@ -210,7 +221,10 @@ impl VectorStore {
 
     /// Parallelized indexing across all pinned physical cores.
     pub fn embed_store(&mut self, store: &DocumentStore, embedder: &EmbedderEngine) {
-        println!(" Parallel-embedding {} chunks into a flat contiguous matrix...", store.chunks.len());
+        println!(
+            " Parallel-embedding {} chunks into a flat contiguous matrix...",
+            store.chunks.len()
+        );
 
         let embedded: Vec<Vec<f32>> = store
             .chunks
@@ -244,8 +258,25 @@ impl VectorStore {
         // Extract meaningful query terms (len >= 4, lowercase, strip punctuation)
         let query_terms: Vec<String> = query
             .split_whitespace()
-            .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase())
-            .filter(|w| w.len() >= 4 && !matches!(w.as_str(), "what" | "when" | "does" | "this" | "that" | "with" | "from" | "over" | "running"))
+            .map(|w| {
+                w.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_lowercase()
+            })
+            .filter(|w| {
+                w.len() >= 4
+                    && !matches!(
+                        w.as_str(),
+                        "what"
+                            | "when"
+                            | "does"
+                            | "this"
+                            | "that"
+                            | "with"
+                            | "from"
+                            | "over"
+                            | "running"
+                    )
+            })
             .collect();
 
         for i in 0..num_chunks {
@@ -260,7 +291,10 @@ impl VectorStore {
             // Lexical boost for exact keyword hits
             let lexical_boost = if !query_terms.is_empty() {
                 let chunk_lower = doc_store.chunks[i].text.to_lowercase();
-                let hits = query_terms.iter().filter(|t| chunk_lower.contains(t.as_str())).count();
+                let hits = query_terms
+                    .iter()
+                    .filter(|t| chunk_lower.contains(t.as_str()))
+                    .count();
                 0.20 * (hits as f32 / query_terms.len() as f32)
             } else {
                 0.0
@@ -318,7 +352,10 @@ impl VectorStore {
         let mut magic = [0u8; 4];
         r.read_exact(&mut magic)?;
         if &magic != MAGIC {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Invalid .ridx magic header"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid .ridx magic header",
+            ));
         }
 
         let mut buf4 = [0u8; 4];
@@ -327,7 +364,10 @@ impl VectorStore {
         r.read_exact(&mut buf4)?;
         let version = u32::from_le_bytes(buf4);
         if version != VERSION {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "Unsupported .ridx version"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Unsupported .ridx version",
+            ));
         }
 
         r.read_exact(&mut buf4)?;
@@ -369,7 +409,10 @@ impl VectorStore {
 
         Ok((
             DocumentStore { chunks },
-            VectorStore { vectors, hidden_dim },
+            VectorStore {
+                vectors,
+                hidden_dim,
+            },
         ))
     }
 }
