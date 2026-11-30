@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+use model::agent;
 use model::embedder::EmbedderEngine;
 use model::rag::{DocumentStore, VectorStore};
 use model::tokenizer::Tokenizer;
@@ -74,6 +75,30 @@ enum Commands {
         #[arg(long)]
         prompt: Option<String>,
     },
+    Agent {
+        #[arg(long, default_value = "llama32-3b.safetensors")]
+        llm: String,
+        #[arg(long, default_value = "llama32_3b_tokenizer.json")]
+        llm_tokenizer: String,
+        #[arg(long)]
+        llm_config: Option<String>,
+        #[arg(long, default_value = "minilm-l6-v2.safetensors")]
+        embedder: String,
+        #[arg(long, default_value = "minilm_tokenizer.json")]
+        embedder_tokenizer: String,
+        #[arg(long, default_value = ".")]
+        docs_dir: String,
+        #[arg(long, default_value = "agent_index.ridx")]
+        index: String,
+        #[arg(long, default_value_t = false)]
+        reindex: bool,
+        #[arg(long)]
+        task: String,
+        #[arg(long, default_value_t = 8)]
+        max_steps: usize,
+        #[arg(long)]
+        threads: Option<usize>,
+    },
 }
 
 fn main() {
@@ -136,21 +161,13 @@ fn main() {
 
             println!("\n--- [2] Loading Knowledge Base ---");
             let start = Instant::now();
-            let (doc_store, vec_store) = if !reindex && Path::new(index).exists() {
-                println!(" Loading cached binary index from '{}'...", index);
-                VectorStore::load_index(index).expect("Failed to load .ridx cache")
-            } else {
-                let embed_tok = Tokenizer::load(embedder_tokenizer).unwrap();
-                let mut docs = DocumentStore::new();
-                docs.ingest_directory(docs_dir, &embed_tok, 85, 15);
-
-                let mut vecs = VectorStore::new();
-                vecs.embed_store(&docs, &embed_engine);
-                vecs.save_index(&docs, index)
-                    .expect("Failed to save .ridx cache");
-                println!(" Saved binary index to '{}'.", index);
-                (docs, vecs)
-            };
+            let (doc_store, vec_store) = load_or_build_index(
+                docs_dir,
+                index,
+                *reindex,
+                embedder_tokenizer,
+                &embed_engine,
+            );
             println!(
                 " Knowledge Base ready ({} chunks) in {:.2}s.",
                 doc_store.chunks.len(),
@@ -195,6 +212,64 @@ fn main() {
                 }
             }
         }
+
+        Commands::Agent {
+            llm,
+            llm_tokenizer,
+            llm_config,
+            embedder,
+            embedder_tokenizer,
+            docs_dir,
+            index,
+            reindex,
+            task,
+            max_steps,
+            threads,
+        } => {
+            let llm_engine = LlmEngine::load(llm, llm_tokenizer, llm_config.as_deref(), *threads);
+            let embed_engine = EmbedderEngine::load(embedder, embedder_tokenizer);
+            let (doc_store, vec_store) = load_or_build_index(
+                docs_dir,
+                index,
+                *reindex,
+                embedder_tokenizer,
+                &embed_engine,
+            );
+
+            let mut session = llm_engine.session(agent::AGENT_SYSTEM_PROMPT);
+            agent::run_agent_loop(
+                &mut session,
+                task,
+                *max_steps,
+                &doc_store,
+                &vec_store,
+                &embed_engine,
+            );
+        }
+    }
+}
+
+fn load_or_build_index(
+    docs_dir: &str,
+    index: &str,
+    reindex: bool,
+    embedder_tokenizer: &str,
+    embed_engine: &EmbedderEngine,
+) -> (DocumentStore, VectorStore) {
+    if !reindex && Path::new(index).exists() {
+        println!(" Loading cached binary index from '{}'...", index);
+        VectorStore::load_index(index).expect("Failed to load .ridx cache")
+    } else {
+        let embed_tok = Tokenizer::load(embedder_tokenizer).unwrap();
+        let mut docs = DocumentStore::new();
+        docs.ingest_directory(docs_dir, &embed_tok, 85, 15);
+
+        let mut vecs = VectorStore::new();
+        vecs.embed_store(&docs, embed_engine);
+        vecs.save_index(&docs, index)
+            .expect("Failed to save .ridx cache");
+        println!(" Saved binary index to '{}'.", index);
+        (docs, vecs)
     }
 }
 

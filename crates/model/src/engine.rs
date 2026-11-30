@@ -28,6 +28,22 @@ pub struct LlmEngine {
 }
 
 impl LlmEngine {
+    
+    pub fn session(&self, system_prompt: &str) -> crate::session::AgentSession<'_> {
+        crate::session::AgentSession::new(
+            &self.tokenizer,
+            &self.embedding,
+            &self.blocks,
+            &self.final_norm,
+            &self.lm_head,
+            &self.config,
+            &self.rope_inv_freq,
+            &self.eos_ids,
+            system_prompt,
+            2048,
+        )
+    }
+
     pub fn load(
         model_path: &str,
         tokenizer_path: &str,

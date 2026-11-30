@@ -112,10 +112,14 @@ impl DocumentStore {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.is_dir() {
+                    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                    if name == "target" || name == ".git" {
+                        continue;
+                    }
                     Self::crawl_directory(&path, files);
                 } else if let Some(ext) = path.extension() {
                     let ext_str = ext.to_string_lossy().to_lowercase();
-                    if ext_str == "txt" || ext_str == "md" || ext_str == "csv" {
+                    if ext_str == "txt" || ext_str == "md" || ext_str == "csv" || ext_str == "rs" {
                         files.push(path);
                     }
                 }
