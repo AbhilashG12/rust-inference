@@ -158,4 +158,4 @@ cargo run --release -- inspect --model smollm-instruct.safetensors
 - **Batched Prefill (M > 1 GEMM):** Parallelize multi-token prompt prefill across physical cores so each Q8 weight row is loaded once per batch instead of once per token, slashing RAG TTFT from seconds to milliseconds.
 - **Speculative Decoding CLI:** Wire the implemented `generate_speculative` and `KVCache::rewind` primitives to a draft/target CLI flag once M > 1 verification is batched.
 - **Axum HTTP API Server:** Expose the local inference and RAG engine behind an OpenAI-compatible `/v1/chat/completions` endpoint.
-- **Constrained Decoding:** Add formal JSON schema / grammar state machines for guaranteed structured outputs.
+-
