@@ -7,6 +7,37 @@ use tensor::tensor::Tensor;
 
 const FSM_CONSTRAIN_MAX_TOKENS: usize = 14;
 
+fn is_balanced_json_object(s: &str) -> bool {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in trimmed.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        } else if ch == '{' {
+            depth += 1;
+        } else if ch == '}' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub struct TurnStats {
     pub delta_prefill_tokens: usize,
     pub completion_tokens: usize,
@@ -148,8 +179,7 @@ impl<'a> AgentSession<'a> {
             }
             let inv_rms = 1.0 / ((ss / dim as f32) + self.config.rms_norm_eps).sqrt();
             for i in 0..dim {
-                scratch.x_norm.data[i] =
-                    scratch.x_curr.data[i] * inv_rms * self.final_norm.data[i];
+                scratch.x_norm.data[i] = scratch.x_curr.data[i] * inv_rms * self.final_norm.data[i];
             }
             self.lm_head
                 .forward_gemv_into(&scratch.x_norm.data, &mut scratch.logits.data)
@@ -313,8 +343,7 @@ impl<'a> AgentSession<'a> {
             }
             let inv_rms = 1.0 / ((ss / dim as f32) + self.config.rms_norm_eps).sqrt();
             for i in 0..dim {
-                scratch.x_norm.data[i] =
-                    scratch.x_curr.data[i] * inv_rms * self.final_norm.data[i];
+                scratch.x_norm.data[i] = scratch.x_curr.data[i] * inv_rms * self.final_norm.data[i];
             }
 
             self.lm_head
@@ -335,14 +364,10 @@ impl<'a> AgentSession<'a> {
             self.tokens.push(next_token);
             generated_count += 1;
 
-            // Stop right after a balanced root closing brace once a JSON object has started
-            if constrain_json && out_text.trim_start().starts_with('{') && next_word.contains('}') {
-                let open_braces = out_text.matches('{').count();
-                let close_braces = out_text.matches('}').count();
-                if close_braces >= open_braces && open_braces > 0 {
-                    on_token(&next_word);
-                    break;
-                }
+            // Stop right after a balanced root closing brace (ignoring braces inside JSON strings)
+            if constrain_json && next_word.contains('}') && is_balanced_json_object(&out_text) {
+                on_token(&next_word);
+                break;
             }
 
             if !on_token(&next_word) {

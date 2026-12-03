@@ -6,3 +6,4 @@ docs
 llama_bench
 *.gguf
 *.ridx
+demo_web

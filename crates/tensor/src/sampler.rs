@@ -90,8 +90,8 @@ impl JsonFsm {
                     // Numbers, booleans, null, colons, commas, brackets
                     matches!(
                         ch,
-                        ':' | ',' | '[' | ']' | '-' | '+' | '.' | 'e' | 'E' | '0'..='9'
-                            | 't' | 'r' | 'u' | 'f' | 'a' | 'l' | 's' | 'n' | 'o'
+                        ':' | ',' | '[' | ']' | '-' | '+' | '.' | 'e' | 'E' | '0'
+                            ..='9' | 't' | 'r' | 'u' | 'f' | 'a' | 'l' | 's' | 'n' | 'o'
                     )
                 }
             }
@@ -138,7 +138,6 @@ impl Default for GenerationConfig {
 pub struct Sampler;
 
 impl Sampler {
-        
     pub fn sample_constrained<F>(
         logits: &Tensor,
         config: &GenerationConfig,
@@ -184,7 +183,6 @@ impl Sampler {
         fsm.advance(&chosen_piece);
         chosen
     }
-
 
     pub fn sample(logits: &Tensor, config: &GenerationConfig, history: &[u32]) -> u32 {
         let vocab_size = *logits.shape.dims().last().unwrap();

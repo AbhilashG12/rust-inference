@@ -12,7 +12,7 @@ pub struct KVCache {
 }
 
 impl KVCache {
-   pub fn new(num_layers: usize, max_seq_len: usize, head_dim: usize) -> Self {
+    pub fn new(num_layers: usize, max_seq_len: usize, head_dim: usize) -> Self {
         Self {
             k_cache: Vec::new(),
             v_cache: Vec::new(),

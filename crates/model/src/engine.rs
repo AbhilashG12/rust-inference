@@ -28,7 +28,6 @@ pub struct LlmEngine {
 }
 
 impl LlmEngine {
-    
     pub fn session(&self, system_prompt: &str) -> crate::session::AgentSession<'_> {
         crate::session::AgentSession::new(
             &self.tokenizer,
@@ -575,8 +574,15 @@ impl LlmEngine {
 
         println!("\n--------------------------------------------------");
         println!(" Performance Benchmarks:");
-        println!("   - TTFT:    {} ms ({} prompt tok)", output.ttft_ms, output.prompt_tokens);
-        println!("   - Decode:  {} tok in {} ms ({:.2} tok/s)", output.completion_tokens, decode_ms, tok_per_sec);
+        println!(
+            "   - TTFT:    {} ms ({} prompt tok)",
+            output.ttft_ms, output.prompt_tokens
+        );
+        println!(
+            "   - Decode:  {} tok in {} ms ({:.2} tok/s)",
+            output.completion_tokens, decode_ms, tok_per_sec
+        );
         println!("   - Latency: {} ms", output.total_latency_ms);
-        println!("   - Memory:  {:.2} MB", output.kv_memory_mb);    }
+        println!("   - Memory:  {:.2} MB", output.kv_memory_mb);
+    }
 }

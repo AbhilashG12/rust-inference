@@ -2,9 +2,9 @@ use crate::avx2_q4::{
     matmul_q4_batch, matmul_q4_gemv, matmul_q4_gemv_gate_up_silu_fused, matmul_q4_gemv_prequant,
     matmul_q4_gemv_qkv_fused,
 };
-use crate::q4::{quantize_row_q8_0, BlockQ8_0, QuantizedTensorQ4_0};
 use crate::cache::KVCache;
 use crate::error::Result;
+use crate::q4::{BlockQ8_0, QuantizedTensorQ4_0, quantize_row_q8_0};
 use crate::quant::QuantizedTensorQ8_0;
 use crate::tensor::Tensor;
 
@@ -70,7 +70,7 @@ pub struct DecodeScratch {
 }
 
 impl DecodeScratch {
-pub fn new(
+    pub fn new(
         hidden_dim: usize,
         kv_dim: usize,
         intermediate_dim: usize,
@@ -265,7 +265,13 @@ impl TransformerBlock {
 
         // 2. RoPE + KV Cache + Zero-Alloc Attention
         apply_rope_with_freq(&mut scratch.q.data, num_heads, head_dim, pos, rope_inv_freq);
-        apply_rope_with_freq(&mut scratch.k.data, num_kv_heads, head_dim, pos, rope_inv_freq);
+        apply_rope_with_freq(
+            &mut scratch.k.data,
+            num_kv_heads,
+            head_dim,
+            pos,
+            rope_inv_freq,
+        );
 
         kv_cache.append(layer_idx, &scratch.k, &scratch.v);
         Tensor::attention_kv_cached_into(

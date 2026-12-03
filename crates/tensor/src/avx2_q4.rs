@@ -1,6 +1,6 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
-use crate::q4::{quantize_row_q8_0, BlockQ4_0, BlockQ8_0};
+use crate::q4::{BlockQ4_0, BlockQ8_0, quantize_row_q8_0};
 use rayon::prelude::*;
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -41,10 +41,7 @@ unsafe fn f16_to_f32_hw(h: u16) -> f32 {
 /// Computes 4 output rows simultaneously for M=1 Decode (GEMV) using AVX2 + FMA + F16C.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2", enable = "fma", enable = "f16c")]
-pub unsafe fn dot_q4_q8_4rows_avx2(
-    w_rows: [&[BlockQ4_0]; 4],
-    x: &[BlockQ8_0],
-) -> [f32; 4] {
+pub unsafe fn dot_q4_q8_4rows_avx2(w_rows: [&[BlockQ4_0]; 4], x: &[BlockQ8_0]) -> [f32; 4] {
     let n_blocks = x.len();
     let mask_0f = _mm_set1_epi8(0x0F);
     let ones_16 = _mm256_set1_epi16(1);
@@ -157,8 +154,16 @@ pub unsafe fn dot_q4_q8_2rows_4tokens_avx2(
             let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_vec0, x_vec), ones_16);
             let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_vec1, x_vec), ones_16);
 
-            acc0[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(s0 * x_scale), acc0[t]);
-            acc1[t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(s1 * x_scale), acc1[t]);
+            acc0[t] = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(p0),
+                _mm256_set1_ps(s0 * x_scale),
+                acc0[t],
+            );
+            acc1[t] = _mm256_fmadd_ps(
+                _mm256_cvtepi32_ps(p1),
+                _mm256_set1_ps(s1 * x_scale),
+                acc1[t],
+            );
 
             off0[t] += s0 * x_off;
             off1[t] += s1 * x_off;
@@ -227,10 +232,26 @@ pub unsafe fn dot_q4_q8_1row_4tokens_avx2(
         let p2 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_vec, x2), ones_16);
         let p3 = _mm256_madd_epi16(_mm256_maddubs_epi16(w_vec, x3), ones_16);
 
-        acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(w_scale * xb0.scale), acc0);
-        acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(w_scale * xb1.scale), acc1);
-        acc2 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p2), _mm256_set1_ps(w_scale * xb2.scale), acc2);
-        acc3 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p3), _mm256_set1_ps(w_scale * xb3.scale), acc3);
+        acc0 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(p0),
+            _mm256_set1_ps(w_scale * xb0.scale),
+            acc0,
+        );
+        acc1 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(p1),
+            _mm256_set1_ps(w_scale * xb1.scale),
+            acc1,
+        );
+        acc2 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(p2),
+            _mm256_set1_ps(w_scale * xb2.scale),
+            acc2,
+        );
+        acc3 = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(p3),
+            _mm256_set1_ps(w_scale * xb3.scale),
+            acc3,
+        );
 
         off0 += w_scale * ((-8 * xb0.sum_x) as f32 * xb0.scale);
         off1 += w_scale * ((-8 * xb1.sum_x) as f32 * xb1.scale);
@@ -266,7 +287,11 @@ pub unsafe fn dot_q4_q8_1row_avx2(w_row: &[BlockQ4_0], x: &[BlockQ8_0]) -> f32 {
         let w_vec = unpack_q4_u8(wb.qs.as_ptr(), mask_0f);
 
         let p = _mm256_madd_epi16(_mm256_maddubs_epi16(w_vec, x_vec), ones_16);
-        acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(w_scale * xb.scale), acc);
+        acc = _mm256_fmadd_ps(
+            _mm256_cvtepi32_ps(p),
+            _mm256_set1_ps(w_scale * xb.scale),
+            acc,
+        );
         off += w_scale * ((-8 * xb.sum_x) as f32 * xb.scale);
     }
 
@@ -383,20 +408,22 @@ pub fn matmul_q4_gemv_qkv_fused(
         }
     }
 
-    (0..num_threads).into_par_iter().for_each(move |tid| unsafe {
-        let qs = (tid * q_per).min(q_dim);
-        let qe = (qs + q_per).min(q_dim);
-        if qs < qe {
-            run_range(wq, q_addr as *mut f32, qs, qe, blocks_per_row, x_q8);
-        }
+    (0..num_threads)
+        .into_par_iter()
+        .for_each(move |tid| unsafe {
+            let qs = (tid * q_per).min(q_dim);
+            let qe = (qs + q_per).min(q_dim);
+            if qs < qe {
+                run_range(wq, q_addr as *mut f32, qs, qe, blocks_per_row, x_q8);
+            }
 
-        let ks = (tid * kv_per).min(kv_dim);
-        let ke = (ks + kv_per).min(kv_dim);
-        if ks < ke {
-            run_range(wk, k_addr as *mut f32, ks, ke, blocks_per_row, x_q8);
-            run_range(wv, v_addr as *mut f32, ks, ke, blocks_per_row, x_q8);
-        }
-    });
+            let ks = (tid * kv_per).min(kv_dim);
+            let ke = (ks + kv_per).min(kv_dim);
+            if ks < ke {
+                run_range(wk, k_addr as *mut f32, ks, ke, blocks_per_row, x_q8);
+                run_range(wv, v_addr as *mut f32, ks, ke, blocks_per_row, x_q8);
+            }
+        });
 }
 
 /// Fused Gate + Up + SiLU(gate) * up in a SINGLE Rayon dispatch (1 barrier, zero `up` buffer traffic).

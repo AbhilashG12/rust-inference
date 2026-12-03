@@ -70,9 +70,9 @@ pub fn quantize_row_q4_0(src: &[f32]) -> Vec<BlockQ4_0> {
             qs[j] = (v0 as u8) | ((v1 as u8) << 4);
         }
 
-        blocks.push(BlockQ4_0 { 
+        blocks.push(BlockQ4_0 {
             scale: f32_to_f16(scale),
-            qs 
+            qs,
         });
     }
     blocks

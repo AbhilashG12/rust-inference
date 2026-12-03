@@ -1,9 +1,9 @@
 use clap::{Parser, Subcommand};
+use model::LlmEngine;
 use model::agent;
 use model::embedder::EmbedderEngine;
 use model::rag::{DocumentStore, VectorStore};
 use model::tokenizer::Tokenizer;
-use model::LlmEngine;
 use std::io::{self, Write};
 use std::path::Path;
 use std::time::Instant;
@@ -161,13 +161,8 @@ fn main() {
 
             println!("\n--- [2] Loading Knowledge Base ---");
             let start = Instant::now();
-            let (doc_store, vec_store) = load_or_build_index(
-                docs_dir,
-                index,
-                *reindex,
-                embedder_tokenizer,
-                &embed_engine,
-            );
+            let (doc_store, vec_store) =
+                load_or_build_index(docs_dir, index, *reindex, embedder_tokenizer, &embed_engine);
             println!(
                 " Knowledge Base ready ({} chunks) in {:.2}s.",
                 doc_store.chunks.len(),
@@ -228,13 +223,8 @@ fn main() {
         } => {
             let llm_engine = LlmEngine::load(llm, llm_tokenizer, llm_config.as_deref(), *threads);
             let embed_engine = EmbedderEngine::load(embedder, embedder_tokenizer);
-            let (doc_store, vec_store) = load_or_build_index(
-                docs_dir,
-                index,
-                *reindex,
-                embedder_tokenizer,
-                &embed_engine,
-            );
+            let (doc_store, vec_store) =
+                load_or_build_index(docs_dir, index, *reindex, embedder_tokenizer, &embed_engine);
 
             let mut session = llm_engine.session(agent::AGENT_SYSTEM_PROMPT);
             agent::run_agent_loop(
